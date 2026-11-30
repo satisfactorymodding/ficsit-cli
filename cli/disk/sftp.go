@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"path/filepath"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 )
 
 var _ Disk = (*sftpDisk)(nil)
@@ -38,15 +40,17 @@ func newSFTP(path string) (Disk, error) {
 		return nil, fmt.Errorf("failed to parse sftp url: %w", err)
 	}
 
-	password, ok := u.User.Password()
-	var auth []ssh.AuthMethod
-	if ok {
-		auth = append(auth, ssh.Password(password))
+	agentConn, err := dialAgent()
+	if err != nil {
+		slog.Warn("not using ssh agent", slog.Any("err", err))
+	}
+	if agentConn != nil {
+		defer agentConn.Close()
 	}
 
 	conn, err := ssh.Dial("tcp", u.Host, &ssh.ClientConfig{
 		User: u.User.Username(),
-		Auth: auth,
+		Auth: sshAuthMethods(u, agentConn),
 
 		// TODO Somehow use systems hosts file
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
@@ -166,4 +170,81 @@ func (l sftpDisk) Open(path string, _ int) (io.WriteCloser, error) {
 	}
 
 	return f, nil
+}
+
+// defaultKeyFiles are the private keys tried from ~/.ssh, in the order ssh tries them
+var defaultKeyFiles = []string{"id_ed25519", "id_ecdsa", "id_rsa"}
+
+// sshAuthMethods returns the auth methods for u: the password in the url if there is one,
+// then public keys from the agent (if agentConn is not nil) and from the default key files
+func sshAuthMethods(u *url.URL, agentConn io.ReadWriter) []ssh.AuthMethod {
+	var auth []ssh.AuthMethod
+	if password, ok := u.User.Password(); ok {
+		auth = append(auth, ssh.Password(password))
+	}
+
+	var agentClient agent.ExtendedAgent
+	if agentConn != nil {
+		agentClient = agent.NewClient(agentConn)
+	}
+	fileSigners := loadDefaultKeys()
+
+	// ssh tries each auth method name only once, so agent and file keys have to share one publickey method
+	return append(auth, ssh.PublicKeysCallback(func() ([]ssh.Signer, error) {
+		var signers []ssh.Signer
+		if agentClient != nil {
+			agentSigners, err := agentClient.Signers()
+			if err != nil {
+				slog.Warn("failed to list ssh agent keys", slog.Any("err", err))
+			}
+			signers = append(signers, agentSigners...)
+		}
+		return dedupeSigners(append(signers, fileSigners...)), nil
+	}))
+}
+
+// loadDefaultKeys returns signers for the unencrypted default key files in ~/.ssh
+func loadDefaultKeys() []ssh.Signer {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+
+	signers := make([]ssh.Signer, 0, len(defaultKeyFiles))
+	for _, name := range defaultKeyFiles {
+		keyPath := filepath.Join(home, ".ssh", name)
+		pem, err := os.ReadFile(keyPath)
+		if err != nil {
+			continue
+		}
+
+		signer, err := ssh.ParsePrivateKey(pem)
+		if err != nil {
+			var missing *ssh.PassphraseMissingError
+			if errors.As(err, &missing) {
+				slog.Info("skipping passphrase-protected ssh key, add it to the ssh agent to use it", slog.String("path", keyPath))
+			} else {
+				slog.Warn("failed to parse ssh key", slog.String("path", keyPath), slog.Any("err", err))
+			}
+			continue
+		}
+		signers = append(signers, signer)
+	}
+	return signers
+}
+
+// dedupeSigners drops repeated keys, so a key that is both in the agent and on disk
+// only counts once against the server's MaxAuthTries
+func dedupeSigners(signers []ssh.Signer) []ssh.Signer {
+	seen := make(map[string]bool, len(signers))
+	unique := signers[:0]
+	for _, s := range signers {
+		key := string(s.PublicKey().Marshal())
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, s)
+	}
+	return unique
 }
