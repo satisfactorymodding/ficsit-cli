@@ -5,13 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -204,36 +201,6 @@ func sshAuthMethods(u *url.URL, agentConn io.ReadWriter) []ssh.AuthMethod {
 		}
 		return dedupeSigners(append(signers, fileSigners...)), nil
 	}))
-}
-
-// dialAgent connects to the ssh agent at SSH_AUTH_SOCK, or on windows to the OpenSSH agent's named pipe.
-// It returns nil, nil when there is no agent
-func dialAgent() (io.ReadWriteCloser, error) {
-	sock := os.Getenv("SSH_AUTH_SOCK")
-
-	if runtime.GOOS == "windows" {
-		if sock == "" {
-			sock = `\\.\pipe\openssh-ssh-agent`
-		}
-		// The pipe opens like a file, and the agent protocol is request/response, so plain file I/O is enough
-		f, err := os.OpenFile(sock, os.O_RDWR, 0)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("failed to open ssh agent pipe %s: %w", sock, err)
-		}
-		return f, nil
-	}
-
-	if sock == "" {
-		return nil, nil
-	}
-	conn, err := net.Dial("unix", sock)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to ssh agent at %s: %w", sock, err)
-	}
-	return conn, nil
 }
 
 // loadDefaultKeys returns signers for the unencrypted default key files in ~/.ssh
